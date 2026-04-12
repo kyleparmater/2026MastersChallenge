@@ -166,6 +166,22 @@
             text-decoration: line-through;
             filter: grayscale(0.15);
         }
+        .pick-card.cut-player {
+            border-left-color: #cc4444;
+            background: #fff5f5;
+        }
+        .cut-badge {
+            display: inline-block;
+            background: #cc4444;
+            color: white;
+            font-size: 9px;
+            font-weight: 700;
+            padding: 2px 6px;
+            border-radius: 10px;
+            margin-left: 6px;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
         .tier-label {
             font-size: 11px;
             font-weight: 700;
@@ -304,8 +320,10 @@
     let poolData = [];
     let fullScoresData = [];
     let scoresHeader = [];
-    let scoresMap = new Map();  // player → clean score
-    let todayMap = new Map();   // player → TODAY score
+    let scoresMap = new Map();      // player → clean score (relative to par, with cut penalty applied)
+    let rawScoresMap = new Map();   // player → raw clean score from sheet
+    let todayMap = new Map();       // player → TODAY score
+    let cutStatusMap = new Map();   // player → true if cut
     
     async function fetchTSV(url) {
         const response = await fetch(url);
@@ -347,7 +365,7 @@
     }
     
     function parseScores(tsvRows) {
-        if (tsvRows.length < 2) return { data: [], header: [], scoreMap: new Map(), todayScoreMap: new Map() };
+        if (tsvRows.length < 2) return { data: [], header: [], rawScoreMap: new Map(), todayScoreMap: new Map(), cutMap: new Map() };
         
         const allHeaders = tsvRows[0];
         
@@ -370,12 +388,17 @@
             }
         }
         
-        // Build scoresMap (Clean Score) and todayMap (TODAY)
+        // Find column indices
         const playerIdx = allHeaders.findIndex(h => h.toLowerCase() === "player");
         const cleanScoreIdx = allHeaders.findIndex(h => h.toLowerCase() === "clean score" || h.toLowerCase().includes("clean"));
         const todayIdx = allHeaders.findIndex(h => h.toLowerCase().trim() === "today");
-        const map = new Map();
+        const r3Idx = allHeaders.findIndex(h => h.toLowerCase() === "r3" || h.toLowerCase() === "round 3");
+        const r4Idx = allHeaders.findIndex(h => h.toLowerCase() === "r4" || h.toLowerCase() === "round 4");
+        const statusIdx = allHeaders.findIndex(h => h.toLowerCase() === "status" || h.toLowerCase() === "cut");
+        
+        const rawMap = new Map();
         const tMap = new Map();
+        const cutMap = new Map();
         
         if (playerIdx !== -1 && cleanScoreIdx !== -1) {
             for (let i = 1; i < tsvRows.length; i++) {
@@ -383,44 +406,101 @@
                 if (row.length <= playerIdx) continue;
                 const player = row[playerIdx]?.trim();
                 if (!player) continue;
-                const score = row[cleanScoreIdx]?.trim();
-                if (score) map.set(player, score);
+                
+                // Check cut status
+                let isCut = false;
+                if (statusIdx !== -1 && row.length > statusIdx) {
+                    const statusVal = row[statusIdx]?.trim().toUpperCase();
+                    isCut = (statusVal === "CUT" || statusVal === "MC" || statusVal === "MISSED CUT");
+                }
+                // Also check if R3 and R4 are empty but player has R1/R2
+                if (!isCut && r3Idx !== -1 && r4Idx !== -1) {
+                    const r3Val = row[r3Idx]?.trim();
+                    const r4Val = row[r4Idx]?.trim();
+                    if ((!r3Val || r3Val === "" || r3Val === "—") && 
+                        (!r4Val || r4Val === "" || r4Val === "—")) {
+                        isCut = true;
+                    }
+                }
+                cutMap.set(player, isCut);
+                
+                // Get raw score
+                const rawScore = row[cleanScoreIdx]?.trim();
+                if (rawScore) rawMap.set(player, rawScore);
+                
+                // Get today score
                 if (todayIdx !== -1 && row.length > todayIdx) {
                     const todayVal = row[todayIdx]?.trim();
                     if (todayVal) tMap.set(player, todayVal);
                 }
             }
-            console.log(`✅ Scores map: ${map.size} players. Today map: ${tMap.size} players. (today column index: ${todayIdx})`);
+            console.log(`✅ Scores parsed: ${rawMap.size} players. Cut players: ${Array.from(cutMap.values()).filter(v => v).length}`);
         } else {
             console.warn("⚠️ Could not find 'Player' or 'Clean Score' columns in Scores sheet.");
         }
         
-        return { data: displayRows, header: displayHeaders, scoreMap: map, todayScoreMap: tMap };
+        return { data: displayRows, header: displayHeaders, rawScoreMap: rawMap, todayScoreMap: tMap, cutMap: cutMap };
+    }
+    
+    // Apply cut penalty: +6 to relative score, +78 to strokes for rounds 3 and 4
+    function applyCutPenalty(playerName, rawScore) {
+        if (!cutStatusMap.get(playerName)) {
+            return { adjustedScore: rawScore, adjustedStrokes: null };
+        }
+        
+        // Parse the raw score
+        let numericScore;
+        if (rawScore === "E" || rawScore === "0") numericScore = 0;
+        else numericScore = parseInt(rawScore, 10);
+        
+        if (isNaN(numericScore)) {
+            return { adjustedScore: rawScore, adjustedStrokes: null };
+        }
+        
+        // Add +12 total (+6 for R3, +6 for R4)
+        const adjustedScoreValue = numericScore + 12;
+        const adjustedScore = adjustedScoreValue > 0 ? `+${adjustedScoreValue}` : 
+                              adjustedScoreValue === 0 ? "E" : `${adjustedScoreValue}`;
+        
+        return { adjustedScore, adjustedStrokes: null };
     }
     
     function getPlayerScore(playerName) {
         if (!playerName) return "—";
-        return scoresMap.get(playerName) || "—";
+        const rawScore = rawScoresMap.get(playerName);
+        if (!rawScore) return "—";
+        
+        const { adjustedScore } = applyCutPenalty(playerName, rawScore);
+        return adjustedScore;
     }
     
     function getPlayerToday(playerName) {
         if (!playerName) return "—";
+        // If player is cut, today should be blank
+        if (cutStatusMap.get(playerName)) return "—";
         return todayMap.get(playerName) || "—";
+    }
+    
+    function isPlayerCut(playerName) {
+        return cutStatusMap.get(playerName) || false;
+    }
+    
+    // Parse score to numeric value for comparison (with cut penalty applied)
+    function getNumericScore(playerName) {
+        const scoreStr = getPlayerScore(playerName);
+        if (scoreStr === "—") return Infinity;
+        if (scoreStr === "E") return 0;
+        return parseInt(scoreStr, 10);
     }
     
     function findHighestScorePlayer(picks) {
         let highestPlayer = null;
         let highestValue = -Infinity;
         for (const player of picks) {
-            const scoreStr = getPlayerScore(player);
-            if (scoreStr !== "—") {
-                let numValue;
-                if (scoreStr === "E" || scoreStr === "0") numValue = 0;
-                else numValue = parseInt(scoreStr, 10);
-                if (!isNaN(numValue) && numValue > highestValue) {
-                    highestValue = numValue;
-                    highestPlayer = player;
-                }
+            const numValue = getNumericScore(player);
+            if (numValue !== Infinity && numValue > highestValue) {
+                highestValue = numValue;
+                highestPlayer = player;
             }
         }
         return highestPlayer;
@@ -432,20 +512,40 @@
             tbody.innerHTML = '<tr><td colspan="4" class="loading">No pool data loaded</td></tr>';
             return;
         }
+        
+        // Recalculate each participant's total based on best 5 of 6 picks (with cut penalty applied)
+        poolData.forEach(entry => {
+            if (entry.picks.length === 0) return;
+            
+            // Get numeric scores for all picks
+            const pickScores = entry.picks.map(player => getNumericScore(player));
+            const validScores = pickScores.filter(s => s !== Infinity);
+            
+            if (validScores.length === 0) return;
+            
+            // Sort and take lowest 5 (best scores)
+            validScores.sort((a, b) => a - b);
+            const bestFive = validScores.slice(0, 5);
+            const total = bestFive.reduce((sum, s) => sum + s, 0);
+            
+            // Format total score
+            entry._calculatedTotal = total;
+            entry.totalScore = total > 0 ? `+${total}` : total === 0 ? "E" : `${total}`;
+        });
+        
         const sorted = [...poolData].sort((a,b) => {
-            const aScore = parseInt(a.totalScore, 10);
-            const bScore = parseInt(b.totalScore, 10);
-            if (!isNaN(aScore) && !isNaN(bScore)) return aScore - bScore;
-            return 0;
+            const aScore = a._calculatedTotal ?? Infinity;
+            const bScore = b._calculatedTotal ?? Infinity;
+            return aScore - bScore;
         });
 
-        // Assign ranks, handling ties (players with the same score share a rank, prefixed with "T")
+        // Assign ranks, handling ties
         let lastScore = null;
         let lastRank = 0;
         sorted.forEach((entry, i) => {
-            if (entry.totalScore !== lastScore) {
+            if (entry._calculatedTotal !== lastScore) {
                 lastRank = i + 1;
-                lastScore = entry.totalScore;
+                lastScore = entry._calculatedTotal;
             }
             entry._rank = String(lastRank);
         });
@@ -457,10 +557,10 @@
 
         tbody.innerHTML = sorted.map(entry => `
             <tr data-name="${escapeHtml(entry.name)}">
-                <td style="font-weight:700; color:#c9a03d;">${escapeHtml(entry._rank)}</td>
+                <td style="font-weight:700; color:#c9a03d;">${escapeHtml(entry._rank || '—')}</td>
                 <td>${escapeHtml(entry.name)}</td>
-                <td>${escapeHtml(entry.totalScore)}</td>
-                <td>${entry.totalStrokes}</td>
+                <td>${escapeHtml(entry.totalScore || '—')}</td>
+                <td>${entry.totalStrokes || '—'}</td>
             </tr>
         `).join("");
         
@@ -479,9 +579,13 @@
             const score = getPlayerScore(player);
             const today = getPlayerToday(player);
             const isHighest = (player === highestPlayer);
+            const isCut = isPlayerCut(player);
             return `
-                <div class="pick-card ${isHighest ? 'highest-score' : ''}">
-                    <div class="tier-label">Tier ${idx+1}</div>
+                <div class="pick-card ${isHighest ? 'highest-score' : ''} ${isCut ? 'cut-player' : ''}">
+                    <div class="tier-label">
+                        Tier ${idx+1}
+                        ${isCut ? '<span class="cut-badge">CUT</span>' : ''}
+                    </div>
                     <div class="player-name">${escapeHtml(player)}</div>
                     <div class="score-row">
                         <div class="score-box">
@@ -493,6 +597,7 @@
                             <div class="score-value">${escapeHtml(today)}</div>
                         </div>
                     </div>
+                    ${isCut ? '<div style="font-size:10px; color:#cc4444; margin-top:6px;">+6 R3/R4 penalty applied</div>' : ''}
                 </div>
             `;
         }).join("");
@@ -500,7 +605,7 @@
         modalDiv.innerHTML = `
             <div style="font-weight:bold; margin-bottom:12px; font-size:1.2rem;">🏆 ${escapeHtml(entry.name)}'s Picks</div>
             <div class="picks-grid">${picksHtml}</div>
-            <div style="margin-top:18px; font-size:12px; color:#7f8c7a;">* Greyed out = highest score (dropped from total)</div>
+            <div style="margin-top:18px; font-size:12px; color:#7f8c7a;">* Greyed out = highest score (dropped from total) · CUT players receive +6 penalty</div>
         `;
         modalDiv.classList.add("show");
         modalDiv.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -536,20 +641,21 @@
             poolData = parsePoolData(poolTSV);
             
             const scoresTSV = await fetchTSV(SCORES_TSV_URL);
-            const { data, header, scoreMap, todayScoreMap } = parseScores(scoresTSV);
+            const { data, header, rawScoreMap, todayScoreMap, cutMap } = parseScores(scoresTSV);
             fullScoresData = data;
             scoresHeader = header;
-            scoresMap = scoreMap;
+            rawScoresMap = rawScoreMap;
             todayMap = todayScoreMap;
+            cutStatusMap = cutMap;
             
-            console.log("Sample scoresMap (first 3):", Array.from(scoresMap.entries()).slice(0,3));
-            console.log("Sample todayMap (first 3):", Array.from(todayMap.entries()).slice(0,3));
+            console.log("Sample scores (after cut penalty):", 
+                Array.from(rawScoresMap.entries()).slice(0,3).map(([p,s]) => `${p}: ${getPlayerScore(p)}`));
             
             renderPool();
             renderFullScores();
         } catch(err) {
             console.error(err);
-            document.getElementById("poolBody").innerHTML = `<tr><td colspan="3" class="error">Error: ${err.message}</td></tr>`;
+            document.getElementById("poolBody").innerHTML = `<tr><td colspan="4" class="error">Error: ${err.message}</td></tr>`;
         }
     }
     
@@ -583,7 +689,7 @@
                 if (sortKey === 'name') {
                     poolData.sort((a,b) => a.name.localeCompare(b.name));
                 } else if (sortKey === 'score') {
-                    poolData.sort((a,b) => parseInt(a.totalScore,10) - parseInt(b.totalScore,10));
+                    poolData.sort((a,b) => (a._calculatedTotal ?? Infinity) - (b._calculatedTotal ?? Infinity));
                 } else if (sortKey === 'strokes') {
                     poolData.sort((a,b) => a.totalStrokes - b.totalStrokes);
                 }
